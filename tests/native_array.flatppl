@@ -1,0 +1,3 @@
+x = external(cartpow(reals, [2, 3, 4, 5]))
+inputs = x
+outputs = x

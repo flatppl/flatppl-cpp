@@ -8,9 +8,8 @@
 #include <type_traits>
 
 using flatppl::normal::Model;
-using flatppl::normal::Outputs;
 
-using Real = decltype(Outputs::total);
+using Real = Model::real_type;
 
 template <typename Container>
 void check(Model& model, const Container& observations, Real mu) {
@@ -20,7 +19,8 @@ void check(Model& model, const Container& observations, Real mu) {
     const double residual = static_cast<double>(observation) - mu;
     expected -= log_normalizer + 0.5 * residual * residual;
   }
-  const auto count = static_cast<std::int32_t>(std::size(observations));
+  const auto count =
+      static_cast<Model::n_element_type>(std::size(observations));
   const double actual = model.evaluate(count, observations, mu).total;
   const double tolerance = std::is_same<Real, float>::value ? 1e-6 : 1e-13;
   if (!std::isfinite(actual) || std::abs(actual - expected) > tolerance) {
@@ -45,7 +45,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     model.evaluate(1, multiple, Real{1});
     throw std::logic_error("accepted an inconsistent observation count");
   } catch (const std::runtime_error& error) {
-    if (std::string(error.what()).find("dimension disagrees") ==
+    if (std::string(error.what()).find("leading dimension is 4, n is 1") ==
         std::string::npos)
       throw;
   }

@@ -79,17 +79,33 @@ directly. Use the `::headers` target with `Model::open(path)` to load it
 at runtime.
 
 Pass arguments in the order declared by the FlatPPL query. The wrapper infers
-the shape of a one-dimensional `std::array` or `std::vector`, or a C array
-with one or two dimensions. A matrix with dynamic rows and a fixed column
-count also accepts a flat `std::vector` in row order. The wrapper divides the
-vector length by the column count and checks for incomplete rows. Use an
-explicit tensor view for other shapes or raw pointers. Pass one generated
+the shape of a built-in array of any rank and of a one-dimensional
+`std::array` or `std::vector`. For a matrix with a fixed positive width,
+pass a vector of rows, such as `std::vector<std::array<float, 2>>`, or a flat
+vector in row order. The compiler checks the width of C arrays and row vectors.
+The wrapper checks flat vectors for incomplete rows.
+
+The generated `Model` provides an element type for each input field, such as
+`Model::counts_element_type`. It also provides `Model::real_type` when the
+query inputs and outputs use a single floating-point type. Pass one generated
 argument per record or table with multiple fields. The wrapper packs its
 fields into ordered tensor leaves.
 
-Pass tensors in dense row-major order. A dynamic dimension may vary between
-calls. The wrapper checks a leading dimension declared directly by another
-scalar input, as in the Normal example.
+A query with one four-dimensional input accepts a C++ array directly.
+
+```cpp
+using Real = Model::real_type;
+Real x[2][3][4][5]{};
+x[1][0][2][3] = 7;
+auto result = model.evaluate(x);
+```
+
+C++17 requires compile-time bounds for this array declaration. For dimensions
+known at runtime, pass a dense row-major buffer as
+`flatppl::TensorView<Real, 4>{values.data(), values.size(), {a, b, c, d}}`.
+The view borrows the buffer. Its size counts elements, and the last index
+varies fastest. The query fixes the rank. Dynamic dimensions can vary between
+calls. The wrapper checks a leading dimension declared by another scalar input.
 
 Reuse a model instance across calls. Pass observations and parameters each
 time. Give concurrent callers separate instances. C++ results own their data.
@@ -117,6 +133,9 @@ Build `examples/linear_regression.flatppl` and configure the same tests with
 design matrix, a length-`P` coefficient vector, and a length-`N` response
 vector. The C++ test calls `model.evaluate(n, x, beta, y)` with 4, 32, 128,
 and 1024 rows on the same model.
+
+For the four-dimensional array test, build `tests/native_array.flatppl` and
+configure the test project with its output directory and `-DMODEL_NAME=native_array`.
 
 ## License
 

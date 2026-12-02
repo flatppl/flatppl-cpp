@@ -33,9 +33,16 @@ struct TensorView {
              std::array<std::uint64_t, Rank> dimensions)
       : data(buffer), size(count), shape(dimensions) {}
 
-  template <std::size_t N, std::size_t R = Rank,
-            std::enable_if_t<R == 1, int> = 0>
-  TensorView(const T (&values)[N]) : TensorView(values, N, {N}) {}
+  template <
+      typename Element, std::size_t N,
+      std::enable_if_t<
+          std::rank_v<Element> + 1 == Rank &&
+              std::is_same_v<const std::remove_all_extents_t<Element>, const T>,
+          int> = 0>
+  TensorView(const Element (&values)[N]) noexcept
+      : size(sizeof(values) / sizeof(T)) {
+    data = array_data_and_shape(values, shape.data());
+  }
 
   template <std::size_t N, std::size_t R = Rank,
             std::enable_if_t<R == 1, int> = 0>
@@ -46,16 +53,23 @@ struct TensorView {
   TensorView(const std::vector<T>& values)
       : TensorView(values.data(), values.size(), {values.size()}) {}
 
-  template <std::size_t Rows, std::size_t Columns, std::size_t R = Rank,
-            std::enable_if_t<R == 2, int> = 0>
-  TensorView(const T (&values)[Rows][Columns])
-      : TensorView(values[0], Rows * Columns, {Rows, Columns}) {}
-
   flatppl_tensor descriptor() const {
     if (size > (std::numeric_limits<std::size_t>::max)() / sizeof(T)) {
       throw std::length_error("FlatPPL input size overflows");
     }
     return {data, shape.data(), Rank, size * sizeof(T)};
+  }
+
+ private:
+  template <typename Element, std::size_t N>
+  static const T* array_data_and_shape(const Element (&values)[N],
+                                       std::uint64_t* extents) noexcept {
+    *extents = N;
+    if constexpr (std::is_array_v<Element>) {
+      return array_data_and_shape(values[0], extents + 1);
+    } else {
+      return values;
+    }
   }
 };
 
@@ -66,9 +80,19 @@ struct MatrixView : TensorView<T, 2> {
 
   MatrixView() = default;
   MatrixView(TensorView<T, 2> view) : TensorView<T, 2>(view) {}
+  template <std::size_t Rows, std::size_t Width,
+            std::enable_if_t<Width != Columns, int> = 0>
+  MatrixView(const T (&)[Rows][Width]) = delete;
+
   MatrixView(const std::vector<T>& values)
       : TensorView<T, 2>(values.data(), values.size(),
                          {values.size() / Columns, Columns}) {}
+  MatrixView(const std::vector<std::array<T, Columns>>& rows)
+      : TensorView<T, 2>(rows.empty() ? nullptr : rows.front().data(),
+                         rows.size() * Columns, {rows.size(), Columns}) {
+    static_assert(sizeof(std::array<T, Columns>) == Columns * sizeof(T),
+                  "FlatPPL requires densely packed matrix rows");
+  }
 };
 
 template <typename T, std::size_t Rank>

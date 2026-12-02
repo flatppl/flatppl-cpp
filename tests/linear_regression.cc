@@ -5,9 +5,8 @@
 #include <string>
 
 using flatppl::linear_regression::Model;
-using flatppl::linear_regression::Outputs;
 
-using Real = decltype(Outputs::total);
+using Real = Model::real_type;
 
 template <std::size_t N>
 void check(Model& model) {
@@ -28,7 +27,7 @@ void check(Model& model) {
     expected_total -= log_normalizer + 0.5 * residual * residual;
   }
 
-  const auto result = model.evaluate(static_cast<std::int32_t>(N), x, beta, y);
+  const auto result = model.evaluate(N, x, beta, y);
   if (result.prediction.shape != std::array<std::uint64_t, 1>{N} ||
       result.prediction.data != predicted) {
     throw std::runtime_error("wrong regression prediction");
@@ -61,7 +60,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     model.evaluate(4, wrong_rows, beta, y);
     throw std::logic_error("accepted an inconsistent matrix row count");
   } catch (const std::runtime_error& error) {
-    if (std::string(error.what()).find("x: dimension disagrees with n") ==
+    if (std::string(error.what()).find("x: leading dimension is 3, n is 4") ==
         std::string::npos)
       throw;
   }

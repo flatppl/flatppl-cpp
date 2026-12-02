@@ -331,7 +331,7 @@ def cpp_type(tensor, container):
 
 def cpp_input_type(tensor):
     shape = tensor.shape
-    if len(shape) == 2 and shape[0] == -1 and shape[1] > 0:
+    if len(shape) == 2 and shape[1] > 0:
         return f"flatppl::MatrixView<{TYPES[tensor.dtype][0]}, {shape[1]}>"
     return cpp_type(tensor, "TensorView")
 
@@ -379,6 +379,18 @@ def cpp_arguments(input_groups, inputs):
 
 def cpp_header(name, symbol, input_groups, inputs, outputs):
     declarations, parameters, args = cpp_arguments(input_groups, inputs)
+    real_types = {
+        tensor.dtype
+        for _, tensor in inputs + outputs
+        if TYPES[tensor.dtype][2] == "real"
+    }
+    aliases = [
+        f"  using {identifier(leaf.name)}_element_type = {TYPES[tensor.dtype][0]};"
+        for leaf, tensor in inputs
+    ]
+    if len(real_types) == 1:
+        aliases.insert(0, f"  using real_type = {TYPES[real_types.pop()][0]};")
+    type_aliases = "\n".join(aliases)
     fields_out = "\n".join(
         f"  {cpp_type(tensor, 'Tensor')} {identifier(leaf.name)};"
         for leaf, tensor in outputs
@@ -406,6 +418,8 @@ namespace flatppl::{name} {{
 
 class Model {{
  public:
+{type_aliases}
+
   static Model linked() {{
     return Model({symbol}(), {{}});
   }}

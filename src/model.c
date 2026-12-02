@@ -1,3 +1,4 @@
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,17 +111,29 @@ static const element_type elements[] = {
 
 static iree_status_t validate(const flatppl_field* field,
                               const flatppl_tensor* value) {
-  if (value->rank != field->rank || (value->rank && !value->shape)) {
+  if (value->rank != field->rank) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "%s: wrong tensor rank", field->name);
+                            "%s: expected rank %zu, received %zu", field->name,
+                            field->rank, value->rank);
+  }
+  if (value->rank && !value->shape) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "%s: missing shape",
+                            field->name);
   }
   size_t bytes = elements[field->type].bytes;
   for (size_t axis = 0; axis < value->rank; ++axis) {
     uint64_t length = value->shape[axis];
-    if (length > INT64_MAX ||
-        (field->shape[axis] >= 0 && length != (uint64_t)field->shape[axis])) {
+    if (field->shape[axis] >= 0 && length != (uint64_t)field->shape[axis]) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                              "%s: wrong dimension", field->name);
+                              "%s: expected %" PRId64
+                              " on axis %zu, received %" PRIu64,
+                              field->name, field->shape[axis], axis, length);
+    }
+    if (length > INT64_MAX) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "%s: length %" PRIu64
+                              " on axis %zu exceeds int64",
+                              field->name, length, axis);
     }
     if (length && bytes > SIZE_MAX / length) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
@@ -128,9 +141,25 @@ static iree_status_t validate(const flatppl_field* field,
     }
     bytes *= (size_t)length;
   }
-  if (bytes != value->bytes || (bytes && !value->data)) {
+  if (bytes != value->bytes) {
+    size_t element_size = elements[field->type].bytes;
+    if (field->rank == 2 && field->shape[1] > 0 &&
+        value->bytes % element_size == 0) {
+      size_t count = value->bytes / element_size;
+      if (count % (uint64_t)field->shape[1] != 0) {
+        return iree_make_status(
+            IREE_STATUS_INVALID_ARGUMENT,
+            "%s: buffer length %zu is not a multiple of row width %" PRId64,
+            field->name, count, field->shape[1]);
+      }
+    }
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "%s: wrong buffer size", field->name);
+                            "%s: shape requires %zu bytes, received %zu",
+                            field->name, bytes, value->bytes);
+  }
+  if (bytes && !value->data) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "%s: missing data",
+                            field->name);
   }
   return iree_ok_status();
 }
@@ -223,9 +252,11 @@ static iree_status_t evaluate(model_context* model,
       const flatppl_tensor* count = &inputs[count_input];
       int64_t rows = read_integer(count->data, count->bytes);
       if (rows < 0 || (uint64_t)rows != inputs[i].shape[0]) {
-        return iree_make_status(
-            IREE_STATUS_INVALID_ARGUMENT, "%s: dimension disagrees with %s",
-            input_fields[i].name, input_fields[count_input].name);
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "%s: leading dimension is %" PRIu64
+                                ", %s is %" PRId64,
+                                input_fields[i].name, inputs[i].shape[0],
+                                input_fields[count_input].name, rows);
       }
     }
     IREE_RETURN_IF_ERROR(push_input(model, &inputs[i], input_fields[i].type));
