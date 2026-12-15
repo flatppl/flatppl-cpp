@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -132,7 +133,8 @@ TENSOR = re.compile(r"tensor<((?:[0-9]+x|\?x)*)(f32|f64|i32|i64|ui64|i1)>")
 class Leaf:
     name: str
     scalar: str | None
-    count: str | None = None
+    extents: tuple = ()
+    parameter: bool = False
 
 
 @dataclass(frozen=True)
@@ -184,13 +186,13 @@ def scalar_kind(typ):
     return None
 
 
-def flatten(typ, expr, prefix, bindings, count=None):
+def flatten(typ, expr, prefix, bindings, extents=(), parameter=False):
     if typ is None:
         typ = node_meta(expr).get("type")
     ref = reference(expr)
     if ref in bindings:
         target = bindings[ref]
-        return flatten(typ, target, prefix or ref, bindings, count)
+        return flatten(typ, target, prefix or ref, bindings, extents, parameter)
     expr = unwrap(expr)
     if typ is not None and (tag(typ, "%record") or tag(typ, "%table")):
         fields = typ[1:] if typ[0] == "%record" else typ[1][1:]
@@ -202,7 +204,8 @@ def flatten(typ, expr, prefix, bindings, count=None):
                 None,
                 f"{prefix}.{name}" if prefix else name,
                 bindings,
-                count,
+                extents,
+                parameter,
             )
         ]
     if tag(typ, "%tuple") or tag(expr, "tuple"):
@@ -216,13 +219,13 @@ def flatten(typ, expr, prefix, bindings, count=None):
             leaf
             for i, (kind, item) in enumerate(zip(types, values), 1)
             for leaf in flatten(
-                kind, item, f"{prefix or 'result'}.{i}", bindings, count
+                kind, item, f"{prefix or 'result'}.{i}", bindings, extents, parameter
             )
         ]
-    return [Leaf(prefix or "result", scalar_kind(typ), count)]
+    return [Leaf(prefix or "result", scalar_kind(typ), extents, parameter)]
 
 
-def leading_count(expr, bindings):
+def input_axes(expr, bindings):
     expr = unwrap(expr)
     if tag(expr, "external") and len(expr) >= 2:
         domain = unwrap(expr[1])
@@ -232,13 +235,13 @@ def leading_count(expr, bindings):
         domain = unwrap(expr[1])
     else:
         target = reference(expr)
-        return leading_count(bindings[target], bindings) if target in bindings else None
+        return input_axes(bindings[target], bindings) if target in bindings else ()
     if tag(domain, "cartpow") and len(domain) == 3:
         dimensions = unwrap(domain[2])
         if tag(dimensions, "vector"):
-            return reference(dimensions[1]) if len(dimensions) > 1 else None
-        return reference(dimensions)
-    return None
+            return tuple(map(reference, dimensions[1:]))
+        return (reference(dimensions),)
+    return ()
 
 
 def flatpir_signature(source):
@@ -251,7 +254,12 @@ def flatpir_signature(source):
             raise BuildError("each FlatPPL input must name a binding")
         binding = bindings[name]
         leaves = flatten(
-            None, binding, name, bindings, leading_count(binding, bindings)
+            None,
+            binding,
+            name,
+            bindings,
+            input_axes(binding, bindings),
+            tag(unwrap(binding), "elementof"),
         )
         if not leaves:
             raise BuildError(f"{name}: input has no tensor fields")
@@ -322,6 +330,51 @@ def match_fields(leaves, tensors, direction):
     return list(zip(leaves, tensors))
 
 
+def metadata_signature(metadata):
+    def fields(items, direction):
+        leaves, tensors = [], []
+        for field in items:
+            dtype = field["dtype"]
+            if dtype not in TYPES:
+                raise BuildError(f"{field['name']}: unsupported tensor type {dtype}")
+            shape = tuple(-1 if n is None else n for n in field["shape"])
+            if any(n > (1 << 63) - 1 for n in shape):
+                raise BuildError("tensor dimension exceeds int64")
+            leaves.append(
+                Leaf(
+                    field["name"],
+                    TYPES[dtype][2],
+                    tuple(field["extent_inputs"]),
+                    field["parameter"],
+                )
+            )
+            tensors.append(Tensor(dtype, shape))
+        return match_fields(leaves, tensors, direction)
+
+    inputs = fields(metadata["inputs"], "inputs")
+    outputs = fields(metadata["outputs"], "outputs")
+    groups = {}
+    for leaf, _ in inputs:
+        groups.setdefault(leaf.name.split(".")[0], []).append(leaf)
+    status = metadata["runtime_status"]
+    status_bytes = 0
+    if status:
+        if (
+            status["index"] != len(outputs)
+            or status["shape"]
+            or status["dtype"] not in ("i32", "i64")
+        ):
+            raise BuildError("unsupported FlatPPL runtime status result")
+        status_bytes = 4 if status["dtype"] == "i32" else 8
+    return (
+        "module." + metadata["entry"],
+        list(groups.items()),
+        inputs,
+        outputs,
+        status_bytes,
+    )
+
+
 def cpp_type(tensor, container):
     element = TYPES[tensor.dtype][0]
     if tensor.shape:
@@ -338,8 +391,8 @@ def cpp_input_type(tensor):
 
 def cpp_arguments(input_groups, inputs):
     declarations = []
-    parameters = []
-    descriptors = []
+    arguments = {}
+    fields = []
     input_types = {leaf.name: tensor for leaf, tensor in inputs}
     used = set()
     for name, leaves in input_groups:
@@ -353,32 +406,120 @@ def cpp_arguments(input_groups, inputs):
             field = parameter
             if len(leaves) > 1:
                 member = identifier(leaf.name[len(name) + 1 :])
-                member_type = cpp_input_type(tensor)
-                members.append(f"  {member_type} {member};")
+                members.append(f"  {cpp_input_type(tensor)} {member};")
                 field = f"{parameter}.{member}"
-            descriptors.append(
-                f"{field}.descriptor()"
-                if tensor.shape
-                else f"::flatppl::scalar({field})"
-            )
+            fields.append(field)
         if members:
             argument_type = f"Input_{parameter}"
             declarations.append(
                 f"struct {argument_type} {{\n" + "\n".join(members) + "\n};\n"
             )
-            parameters.append(f"const struct {argument_type}& {parameter}")
         else:
             argument_type = cpp_input_type(input_types[leaves[0].name])
-            parameters.append(f"{argument_type} {parameter}")
-    return (
-        "\n".join(declarations),
-        ", ".join(parameters),
-        ",\n        ".join(descriptors),
+        arguments[parameter] = argument_type
+    return "\n".join(declarations), arguments, fields
+
+
+def cpp_methods(arguments, fields, inputs, output_count):
+    def descriptor(field, tensor):
+        return (
+            f"{field}.descriptor()" if tensor.shape else f"::flatppl::scalar({field})"
+        )
+
+    def signature(args):
+        return ", ".join(f"{kind} {name}" for name, kind in args.items())
+
+    def inferred(batch):
+        values = {}
+        for (leaf, _), field, axes in zip(inputs, fields, extent_indices(inputs)):
+            if batch and leaf.parameter:
+                continue
+            for axis, index in enumerate(axes):
+                if index >= 0 and not inputs[index][0].parameter:
+                    key = fields[index]
+                    values.setdefault(
+                        key,
+                        f"::flatppl::extent<{arguments[key]}>({field}.shape[{axis}])",
+                    )
+        return values
+
+    batch_template = "  template <typename Range = std::vector<Point>>\n"
+
+    def overload(method, result, args, batch=False):
+        values = inferred(batch)
+        if not values:
+            return ""
+        params = signature({k: v for k, v in args.items() if k not in values})
+        call = ", ".join(values.get(k, k) for k in args)
+        return f"""
+{batch_template if batch else ""}  {result} {method}({params}) {{
+    return this->{method}({call});
+  }}
+"""
+
+    descriptors = ",\n        ".join(
+        descriptor(field, tensor) for field, (_, tensor) in zip(fields, inputs)
     )
+    methods = f"""
+  Outputs evaluate({signature(arguments)}) {{
+    const std::array<flatppl_tensor, {len(inputs)}> inputs_ = {{{{
+        {descriptors}
+    }}}};
+    return read_(instance_.evaluate(inputs_.data(), inputs_.size()));
+  }}
+"""
+    methods += overload("evaluate", "Outputs", arguments)
+    params = {
+        field.split(".")[0]
+        for field, (leaf, _) in zip(fields, inputs)
+        if leaf.parameter
+    }
+    if not params:
+        return methods
+
+    point = {k: v for k, v in arguments.items() if k in params}
+    fixed = {k: v for k, v in arguments.items() if k not in params}
+    if len(point) == 1:
+        methods += f"\n  using Point = {next(iter(point.values()))};\n"
+    else:
+        members = "\n".join(f"    {v} {k};" for k, v in point.items())
+        methods += f"\n  struct Point {{\n{members}\n  }};\n"
+    fixed["input_points_"] = "const Range&"
+    shared, varying = [], []
+    for field, (leaf, tensor) in zip(fields, inputs):
+        if leaf.parameter:
+            path = "." + field if len(point) > 1 else field[len(next(iter(point))) :]
+            varying.append(
+                f"      params_.push_back({descriptor('point_' + path, tensor)});"
+            )
+        else:
+            shared.append(descriptor(field, tensor))
+    shared_args = ", ".join(shared)
+    push = "\n".join(varying)
+    methods += f"""
+{batch_template}  std::vector<Outputs> evaluate_batch({signature(fixed)}) {{
+    const auto& points_ = ::flatppl::point_views<Point>(input_points_);
+    const std::array<flatppl_tensor, {len(shared)}> shared_ = {{{{{shared_args}}}}};
+    std::vector<flatppl_tensor> params_;
+    params_.reserve(points_.size() * {len(varying)});
+    for (const auto& point_ : points_) {{
+{push}
+    }}
+    const auto* results_ = instance_.evaluate_batch(
+        shared_.data(), shared_.size(), params_.data(), {len(varying)}, points_.size());
+    std::vector<Outputs> values_;
+    values_.reserve(points_.size());
+    for (std::size_t i_ = 0; i_ < points_.size(); ++i_)
+      values_.push_back(read_(results_ + i_ * {output_count}));
+    return values_;
+  }}
+"""
+    return methods + overload("evaluate_batch", "std::vector<Outputs>", fixed, True)
 
 
 def cpp_header(name, symbol, input_groups, inputs, outputs):
-    declarations, parameters, args = cpp_arguments(input_groups, inputs)
+    declarations, arguments, fields = cpp_arguments(input_groups, inputs)
+    methods = cpp_methods(arguments, fields, inputs, len(outputs))
     real_types = {
         tensor.dtype
         for _, tensor in inputs + outputs
@@ -408,7 +549,7 @@ def cpp_header(name, symbol, input_groups, inputs, outputs):
     return f"""#pragma once
 #include "flatppl.hpp"
 
-extern "C" const flatppl_model_api* {symbol}(void);
+extern "C" const flatppl_query_api* {symbol}(void);
 
 namespace flatppl::{name} {{
 
@@ -426,23 +567,19 @@ class Model {{
 
   static Model open(const char* path) {{
     flatppl::Library library(path);
-    const auto* api = library.api("{symbol}");
+    const auto* api = library.api<flatppl_query_api>("{symbol}");
     return Model(api, std::move(library));
   }}
 
-  Outputs evaluate({parameters}) {{
-    const std::array<flatppl_tensor, {len(inputs)}> input_tensors_ = {{{{
-        {args}
-    }}}};
-    const auto* results_ =
-        instance_.evaluate(input_tensors_.data(), input_tensors_.size());
+{methods}
+ private:
+  static Outputs read_(const flatppl_tensor* results_) {{
     return {{
         {returns}
     }};
   }}
 
- private:
-  Model(const flatppl_model_api* api, flatppl::Library library)
+  Model(const flatppl_query_api* api, flatppl::Library library)
       : instance_(api, std::move(library)) {{}}
 
   flatppl::Instance instance_;
@@ -471,20 +608,28 @@ def c_fields(name, fields):
     )
 
 
-def c_config(symbol, entry, inputs, outputs, status_bytes):
-    max_rank = max([1] + [len(tensor.shape) for _, tensor in inputs + outputs])
-    scalar_inputs = {
+def extent_indices(inputs):
+    scalars = {
         leaf.name: i
         for i, (leaf, tensor) in enumerate(inputs)
-        if not tensor.shape and tensor.dtype in ("i32", "i64")
+        if not tensor.shape and tensor.dtype in ("i32", "i64") and "." not in leaf.name
     }
-    extents = [
-        scalar_inputs.get(leaf.count, -1)
-        if tensor.shape and tensor.shape[0] == -1
-        else -1
+    return [
+        [
+            scalars.get(leaf.extents[axis], -1)
+            if dim == -1 and axis < len(leaf.extents)
+            else -1
+            for axis, dim in enumerate(tensor.shape)
+        ]
         for leaf, tensor in inputs
     ]
-    counts = ", ".join(map(str, extents or [-1]))
+
+
+def c_config(symbol, entry, inputs, outputs, status_bytes):
+    max_rank = max([1] + [len(tensor.shape) for _, tensor in inputs + outputs])
+    axes = extent_indices(inputs)
+    counts = ", ".join("{" + ", ".join(map(str, row or [-1])) + "}" for row in axes)
+    parameters = ", ".join("1" if leaf.parameter else "0" for leaf, _ in inputs)
     return f"""#define MODEL_SYMBOL {symbol}
 #define MODEL_ENTRY_POINT {json.dumps(entry)}
 #define INPUT_COUNT {len(inputs)}
@@ -494,7 +639,9 @@ def c_config(symbol, entry, inputs, outputs, status_bytes):
 
 {c_fields("input_fields", inputs)}
 {c_fields("output_fields", outputs)}
-static const int leading_extent_inputs[] = {{{counts}}};
+static const int extent_inputs[][MAX_RANK] = {{{counts or "{-1}"}}};
+static const int parameter_inputs[] = {{{parameters or "0"}}};
+#define PARAMETER_COUNT {sum(leaf.parameter for leaf, _ in inputs)}
 """
 
 
@@ -528,13 +675,22 @@ def build_model(args, out, flatppl, iree, iree_compile, name, cache):
     source = cache / "model"
     source.mkdir(exist_ok=True)
     query = args.query.resolve()
-    inferred = source / "query.flatpir"
-    flatpir = source / "query.flatpir.json"
     mlir = source / "query.mlir"
     vmfb = source / "query.vmfb"
-    run([flatppl, "infer", query, inferred, "--no-header"], quiet=True)
-    run([flatppl, "convert", inferred, flatpir, "--no-header"], quiet=True)
+    metadata = source / "query.json"
     options = ["--dtype", args.dtype] if args.dtype else []
+    typed = args.fetch_flatppl
+    if not typed:
+        help_text = run([flatppl, "stablehlo", "--help"], quiet=True)
+        typed = "--metadata" in help_text
+        if args.wrt and (not typed or "--ad-wrt" not in help_text):
+            raise BuildError(
+                "--wrt needs --fetch-flatppl or a local compiler with --metadata and autodiff"
+            )
+    if typed:
+        options.extend(["--metadata", metadata])
+    for parameter in args.wrt:
+        options.extend(["--ad-wrt", parameter])
     run(
         [
             flatppl,
@@ -547,17 +703,26 @@ def build_model(args, out, flatppl, iree, iree_compile, name, cache):
         ],
         quiet=True,
     )
-
-    input_groups, output_leaves = flatpir_signature(json.loads(flatpir.read_text()))
-    input_leaves = [leaf for _, group in input_groups for leaf in group]
     stablehlo = mlir.read_text()
-    entry, input_tensors, output_tensors, status = stablehlo_signature(stablehlo)
-    inputs = match_fields(input_leaves, input_tensors, "inputs")
-    outputs = match_fields(output_leaves, output_tensors, "outputs")
+    if typed:
+        entry, input_groups, inputs, outputs, status = metadata_signature(
+            json.loads(metadata.read_text())
+        )
+    else:
+        # Older local compilers still support value queries.
+        inferred = source / "query.flatpir"
+        flatpir = source / "query.flatpir.json"
+        run([flatppl, "infer", query, inferred, "--no-header"], quiet=True)
+        run([flatppl, "convert", inferred, flatpir, "--no-header"], quiet=True)
+        input_groups, output_leaves = flatpir_signature(json.loads(flatpir.read_text()))
+        input_leaves = [leaf for _, group in input_groups for leaf in group]
+        entry, input_tensors, output_tensors, status = stablehlo_signature(stablehlo)
+        inputs = match_fields(input_leaves, input_tensors, "inputs")
+        outputs = match_fields(output_leaves, output_tensors, "outputs")
     fingerprint = hashlib.sha256(repr((inputs, outputs, status)).encode()).hexdigest()[
         :16
     ]
-    symbol = f"flatppl_query_{name}_{fingerprint}_api_v1"
+    symbol = f"flatppl_query_{name}_{fingerprint}_api_v2"
     (source / "model_config.h").write_text(
         c_config(symbol, entry, inputs, outputs, status)
     )
@@ -565,6 +730,12 @@ def build_model(args, out, flatppl, iree, iree_compile, name, cache):
 
     iree_mlir = source / "query.iree.mlir"
     iree_mlir.write_text(apply_iree_workarounds(stablehlo))
+    # The embedded ELF loader cannot resolve double-precision libm calls.
+    link_options = []
+    if sys.platform in ("darwin", "linux") and any(
+        t.dtype == "f64" for _, t in inputs + outputs
+    ):
+        link_options.append("--iree-llvmcpu-link-embedded=false")
     run(
         [
             iree_compile,
@@ -574,6 +745,7 @@ def build_model(args, out, flatppl, iree, iree_compile, name, cache):
             "--iree-hal-target-device=local",
             "--iree-hal-local-target-device-backends=llvm-cpu",
             "--iree-llvmcpu-target-cpu=generic",
+            *link_options,
             "-o",
             vmfb,
         ],
@@ -701,6 +873,13 @@ def main():
     )
     parser.add_argument(
         "--dtype", choices=("f32", "f64"), help="default: use FlatPPL's default"
+    )
+    parser.add_argument(
+        "--wrt",
+        action="append",
+        default=[],
+        metavar="INPUT",
+        help="return the value and gradient for this input (repeatable)",
     )
     parser.add_argument("--name", help="name of the library and C++ namespace")
     parser.add_argument("--jobs", type=int, help="parallel CMake build jobs")

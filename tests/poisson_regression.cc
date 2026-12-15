@@ -14,9 +14,8 @@ using Real = Model::real_type;
 using Count = Model::counts_element_type;
 using Row = std::array<Real, 2>;
 
-static_assert(!std::is_invocable_v<decltype(&Model::evaluate), Model&,
-                                   Model::n_element_type, Real (&)[3][3],
-                                   Real (&)[2], Count (&)[3]>);
+static_assert(
+    !std::is_constructible_v<flatppl::MatrixView<Real, 2>, Real (&)[3][3]>);
 
 template <std::size_t N>
 Real check(Model& model, const std::vector<Row>& x, const Real (&beta)[2],
@@ -59,6 +58,37 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     throw std::runtime_error("flat input and row vectors disagree");
   }
 
+  if (model.evaluate(flat_x, beta, counts).log_posterior != log_posterior)
+    throw std::runtime_error("wrong inferred row count");
+  try {
+    model.evaluate(flat_x, beta, zero);
+    throw std::logic_error("accepted inconsistent data lengths");
+  } catch (const std::runtime_error& error) {
+    if (std::string(error.what())
+            .find("counts: leading dimension is 1, n is 3") ==
+        std::string::npos)
+      throw;
+  }
+#ifdef __cpp_lib_mdspan
+  const std::mdspan matrix(flat_x.data(), 3, 2);
+  const Real columns[] = {1, 1, 1, -1, 0, 2};
+  std::mdspan<const Real, std::extents<std::size_t, 3, 2>, std::layout_left>
+      by_column(columns);
+  if (model.evaluate(matrix, beta, counts).log_posterior != log_posterior ||
+      model.evaluate(by_column, beta, counts).log_posterior != log_posterior)
+    throw std::runtime_error("wrong mdspan layout");
+#endif
+#ifdef FLATPPL_USE_EIGEN
+  Eigen::Matrix<Real, 3, 2> columns_in_eigen;
+  columns_in_eigen << 1, -1, 1, 0, 1, 2;
+  Eigen::Matrix<Real, 3, 2, Eigen::RowMajor> rows_in_eigen = columns_in_eigen;
+  Eigen::Map<const Eigen::Matrix<Real, 2, 1>> coefficients(beta);
+  if (model.evaluate(columns_in_eigen, coefficients, counts).log_posterior !=
+          log_posterior ||
+      model.evaluate(rows_in_eigen, coefficients, counts).log_posterior !=
+          log_posterior)
+    throw std::runtime_error("wrong Eigen layout");
+#endif
   const std::vector<Real> partial_row{1};
   try {
     model.evaluate(1, partial_row, beta, zero);
