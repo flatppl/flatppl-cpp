@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.request import urlopen
 from zipfile import ZipFile
 
-FLATPPL_REVISION = "5d4cb2050fb9bbf3c7f715eab95e8201400c05cc"
+FLATPPL_REVISION = "8ec98b9de650dc111c2ea5a8faf850a309d6d357"
 IREE_VERSION = "3.11.0"
 IREE_REVISION = "e4a3b0405d7d23554da26403658d0e8c3c5ecf25"
 IREE_ASSET_PREFIX = "iree_base_compiler-3.11.0rc20260316-cp312-abi3-"
@@ -54,6 +54,7 @@ def run(arguments, *, quiet=False, env=None):
         if quiet:
             sys.stderr.write(process.stdout + process.stderr)
         raise BuildError(f"{Path(arguments[0]).name} exited with {process.returncode}")
+    return process.stdout
 
 
 @contextmanager
@@ -104,6 +105,8 @@ def flatppl_compiler(path, fetch, cache):
                         "--release",
                         "-p",
                         "flatppl-cli",
+                        "--features",
+                        "autodiff",
                         "--bin",
                         "flatppl",
                     ],

@@ -21,10 +21,9 @@ IREE checkout needs its `benchmark`, `flatcc`, and `printf` submodules.
   --iree-compile /path/to/iree-compile
 ```
 
-The command inherits FlatPPL's precision. Use the default `f32` for the Poisson
-example. Use `--dtype f64` for models supported in double precision. Use a
-separate output directory for each precision. Set `--name` to give linked
-models distinct names.
+The command inherits FlatPPL's precision. The Poisson example supports the
+default `f32` and `--dtype f64` on macOS and Linux. Use a separate output
+directory for each precision. Set `--name` to give linked models distinct names.
 
 Use the fetch flags to download pinned tools explicitly. The command builds
 FlatPPL from source and downloads the IREE compiler. It caches the tools and
@@ -61,7 +60,7 @@ float log_posterior(const char* library_path) {
   };
   const float beta[] = {0.25f, 0.5f};
   const std::int32_t counts[] = {0, 2, 4};
-  return model.evaluate(3, x, beta, counts).log_posterior;
+  return model.evaluate(x, beta, counts).log_posterior;
 }
 ```
 
@@ -84,6 +83,17 @@ the shape of a built-in array of any rank and of a one-dimensional
 pass a vector of rows, such as `std::vector<std::array<float, 2>>`, or a flat
 vector in row order. The compiler checks the width of C arrays and row vectors.
 The wrapper checks flat vectors for incomplete rows.
+
+When a scalar input gives a `cartpow` axis length, the wrapper can infer it
+from the buffer shape. The explicit form `model.evaluate(3, x, beta, counts)`
+still works. Both forms check each named axis across all inputs before
+execution. Pass computed lengths explicitly when the compiler cannot identify
+a scalar input for them.
+
+With a C++23 implementation of `<mdspan>`, pass a `std::mdspan` with the
+default accessor directly. To use Eigen, add Eigen's include directory and
+define `FLATPPL_USE_EIGEN` for the consumer target. Both adapters borrow dense
+row-major buffers. They pack other layouts into row order for the call.
 
 The generated `Model` provides an element type for each input field, such as
 `Model::counts_element_type`. It also provides `Model::real_type` when the
@@ -115,6 +125,62 @@ The prototype supports dense real, integer, and Boolean tensor queries that
 lower through the existing StableHLO log-density mode. It reports incompatible
 signatures and propagates IREE errors and FlatPPL runtime status.
 
+## Values and gradients
+
+The pinned compiler includes autodiff. Build a double-precision Poisson
+query and its gradient with one command.
+
+```sh
+./flatppl-build examples/poisson_regression.flatppl \
+  --fetch-flatppl --fetch-iree --wrt beta --dtype f64 \
+  --name poisson_grad --out-dir build/poisson_grad
+```
+
+For a local compiler, build the CLI in `flatppl-rust` with the `autodiff` feature.
+
+```sh
+cargo build --release --locked -p flatppl-cli --bin flatppl --features autodiff
+```
+
+Replace `--fetch-flatppl` with `--flatppl /path/to/flatppl-rust/target/release/flatppl`.
+The compiler writes the query signature with `stablehlo --metadata`,
+including the names and shapes of the gradients.
+
+Use `--wrt` once for each input to differentiate. The query must return
+a real scalar. The generated result contains the value and the requested
+derivatives. The same library accepts different numbers of observations.
+
+```cpp
+#include "poisson_grad.hpp"
+
+using Model = flatppl::poisson_grad::Model;
+
+void evaluate(Model& model) {
+  const double x[][2] = {{1, -1}, {1, 0}, {1, 2}};
+  const Model::counts_element_type counts[] = {0, 2, 4};
+  const double beta[] = {0.25, 0.5};
+  auto [log_posterior, d_beta] = model.evaluate(x, beta, counts);
+  // d_beta.data contains the intercept and slope derivatives.
+
+  const std::vector<std::array<double, 2>> points{{0.25, 0.5}, {-0.75, 0}};
+  auto fits = model.evaluate_batch(x, counts, points);
+  // fits[1].log_posterior and fits[1].d_beta belong to the second point.
+}
+```
+
+## Batches
+
+Queries with `elementof` inputs also provide `evaluate_batch`. Pass the fixed
+inputs in declaration order, then the parameter points. Each point supplies
+all `elementof` inputs, including any without a requested derivative.
+For one parameter, `Model::Point` is its input type. For several parameters,
+it is a struct with a field for each parameter in declaration order.
+
+The runtime copies shared data once per batch and evaluates the points in
+order. It returns one owning `Outputs` per point. A failed point stops the
+batch. The next call reads fresh data. Keep borrowed inputs alive through
+the call, including any arrays referenced by stored `Model::Point` views.
+
 ## Verify
 
 Build the Poisson example, then point the tests at its output directory.
@@ -136,6 +202,13 @@ and 1024 rows on the same model.
 
 For the four-dimensional array test, build `tests/native_array.flatppl` and
 configure the test project with its output directory and `-DMODEL_NAME=native_array`.
+
+For gradient tests, build the Poisson query above and set
+`-DMODEL_NAME=poisson_grad`. For `examples/normal.flatppl` use
+`--wrt mu --name normal_grad` and `-DMODEL_NAME=normal_grad`.
+Both tests check analytic gradients and batches at several row counts.
+Build `tests/axes.flatppl` with `-DMODEL_NAME=axes` in the test project
+to check agreement on both matrix axes and errors from runtime indexing.
 
 ## License
 

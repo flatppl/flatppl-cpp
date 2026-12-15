@@ -1,0 +1,8 @@
+n = external(posintegers)
+p = external(posintegers)
+x = external(cartpow(reals, [n, p]))
+v = external(cartpow(reals, 3))
+i = external(posintegers)
+item = v[i]
+inputs = (n, p, x, v, i)
+outputs = (x, item)

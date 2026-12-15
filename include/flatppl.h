@@ -50,6 +50,18 @@ typedef struct {
 
 typedef const flatppl_model_api* (*flatppl_get_api)(void);
 
+/* The generated query symbol also supports batches. Keep the generic v1
+   entry point unchanged. Each list follows the order of the model inputs,
+   split into fixed data and elementof parameters. Results are point-major. */
+typedef struct {
+  flatppl_model_api model;
+  int (*evaluate_batch)(void* context, const flatppl_tensor* shared,
+                        size_t shared_count, const flatppl_tensor* points,
+                        size_t parameter_count, size_t point_count,
+                        const flatppl_tensor** outputs, char* error,
+                        size_t error_capacity);
+} flatppl_query_api;
+
 /* Look this symbol up on the model library handle for generic loading. */
 const flatppl_model_api* flatppl_model_api_v1(void);
 
